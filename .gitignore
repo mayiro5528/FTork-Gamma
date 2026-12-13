@@ -11,3 +11,8 @@ local.properties
 *.keystore
 keystore.properties
 
+
+# web test
+tools/webtest/node_modules/
+tools/webtest/shots/
+tools/webtest/package-lock.json

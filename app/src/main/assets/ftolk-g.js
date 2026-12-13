@@ -354,7 +354,8 @@
       originalRender();
       if (mode !== 'live') return;
       var info = document.getElementById('liveInfo');
-      var dual = dualReady();
+      // Gemini 실시간 번역(스트림)이면 두 언어를 늘 같이 들어요
+      var dual = (typeof useStream === 'function' && useStream()) || dualReady();
       var state = ''; try { state = N.dualState(); } catch (e) {}
       if (liveActive && !liveStopping) {
         if (liveAct === 'idle' || !liveAct) info.textContent = dual
@@ -482,7 +483,7 @@
         '<label class="gm-field">글 번역·사진 모델<input type="text" id="gmTextModel" spellcheck="false" autocomplete="off"></label>' +
         '<label class="gm-field">하루 사용 한도(분, 0 = 제한 없음)<input type="number" id="gmLimit" min="0" step="5"></label>' +
         '<div class="gm-info" id="gmInfo"></div>' +
-        '<div class="gm-help">키는 Google AI Studio(aistudio.google.com)의 "Get API key"에서 무료로 만들 수 있어요. 키는 휴대폰 안에 암호화해서 저장해요.</div>';
+        '<div class="gm-help">키는 Google AI Studio(aistudio.google.com)의 "Get API key"에서 만들어요. 무료 등급은 번역이 수십 초씩 밀리는 일이 보고돼 있어서, 결제를 연결한 프로젝트의 키를 권장해요. 키는 휴대폰 안에 암호화해서 저장해요.</div>';
       var anchor = document.getElementById('aiTestOut');
       if (anchor && anchor.parentNode === ai) ai.insertBefore(box, anchor); else ai.appendChild(box);
       var st = document.createElement('style');

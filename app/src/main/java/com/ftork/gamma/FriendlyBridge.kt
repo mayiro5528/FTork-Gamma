@@ -1069,6 +1069,7 @@ class FriendlyBridge(private val activity: MainActivity) {
         override fun onState(text: String) { ui {
             if (liveStreamId != id) return@ui
             if (!started && text.startsWith("번역 중")) { started = true; emitSpeech(id, "start", "") }
+            if (text.startsWith("지연")) emitSpeech(id, "notice", text.removePrefix("지연 · "))
         } }
         override fun onPartial(source: String, translated: String, from: String, to: String) { ui {
             if (liveStreamId == id) emitSpeech(id, "partial", JSONObject().put("text", source).put("result", translated).put("from", from).put("to", to).toString())

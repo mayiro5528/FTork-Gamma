@@ -27,6 +27,8 @@ class LiveSession(
     /** 키를 "Android 앱"으로 제한했을 때 필요한 값 */
     private val androidPackage: String? = null,
     private val androidCert: String? = null,
+    /** 시험용 가짜 서버 주소. 평소에는 Google 주소 */
+    private val endpoint: String = LiveProtocol.ENDPOINT,
 ) {
     interface Listener {
         fun onReady(session: LiveSession, model: String, ms: Long)
@@ -69,7 +71,7 @@ class LiveSession(
     }
 
     private fun connect(why: String) {
-        val url = LiveProtocol.ENDPOINT + "?key=" + apiKey
+        val url = endpoint + "?key=" + apiKey
         val req = Request.Builder().url(url).apply {
             androidPackage?.let { header("X-Android-Package", it) }
             androidCert?.let { header("X-Android-Cert", it.replace(":", "")) }

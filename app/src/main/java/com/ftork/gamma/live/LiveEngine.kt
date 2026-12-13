@@ -41,6 +41,9 @@ class LiveEngine(
         val androidPackage: String? = null,
         val androidCert: String? = null,
         val gapMs: Long = 1600,
+        val endpoint: String = LiveProtocol.ENDPOINT,
+        /** 말을 시작했는데 이만큼 번역이 안 나오면 "늦어지고 있어요" 알림 (서버가 가끔 수십 초 멈췄다 몰아서 보내요) */
+        val stallMs: Long = 10_000,
     )
 
     private class Lane(val session: LiveSession, val lines: LineAssembler) {
@@ -59,6 +62,8 @@ class LiveEngine(
     @Volatile private var speechStartAt = 0L
     @Volatile private var waitingFirst = false
     @Volatile var lastLatencyMs = -1L; private set
+    @Volatile private var stallNoticed = false
+    private var stallMs = 10_000L
 
     private val sink = MicCapture.Sink { pcm, rms, at -> onChunk(pcm, rms, at) }
 
@@ -67,7 +72,7 @@ class LiveEngine(
         running = true; hadLines = false; readyCount = 0
         startedAt = SystemClock.elapsedRealtime()
         quietSince = startedAt; speechStartAt = 0; waitingFirst = false; lastLatencyMs = -1
-        targets = o.targets
+        targets = o.targets; stallMs = o.stallMs; stallNoticed = false
         lanes.clear()
         val listener = object : LiveSession.Listener {
             override fun onReady(session: LiveSession, model: String, ms: Long) {
@@ -81,8 +86,8 @@ class LiveEngine(
             override fun onFailed(session: LiveSession, reason: String) { stop(reason) }
         }
         for (t in o.targets) {
-            val s = LiveSession(client, o.apiKey, o.models, t, listener, o.androidPackage, o.androidCert)
-            lanes += Lane(s, LineAssembler(o.gapMs))
+            val s = LiveSession(client, o.apiKey, o.models, t, listener, o.androidPackage, o.androidCert, o.endpoint)
+            lanes += Lane(s, LineAssembler(o.gapMs, t))
         }
         mic.add(sink)
         mic.onError = { stop(it) }
@@ -96,7 +101,7 @@ class LiveEngine(
         mic.remove(sink)
         mic.stop()
         lanes.forEach { it.session.stop() }
-        lanes.forEach { lane -> lane.lines.flush()?.let { emitLine(lane, it) } }
+        lanes.forEach { lane -> while (true) emitLine(lane, lane.lines.flush() ?: break) }
         val sec = (SystemClock.elapsedRealtime() - startedAt) / 1000
         val kb = lanes.sumOf { it.session.sentBytes } / 1024
         callbacks.onLog("멈춤 · $reason · ${sec}초 · 보낸 소리 ${kb}KB")
@@ -109,6 +114,7 @@ class LiveEngine(
         if (!running) return
         for (lane in lanes) lane.session.send(pcm)
         measure(rms, at)
+        checkStall(at)
         for (lane in lanes) lane.lines.tick(at)?.let { emitLine(lane, it) }
     }
 
@@ -122,6 +128,7 @@ class LiveEngine(
         m.output?.let {
             changed = lane.lines.output(it, now) or changed
             lane.lastOutputAt = now
+            if (stallNoticed) { stallNoticed = false; callbacks.onState("번역 중 · 말하면 바로 번역해요") }
             if (waitingFirst && speechStartAt > 0) {
                 waitingFirst = false
                 lastLatencyMs = now - speechStartAt
@@ -138,7 +145,10 @@ class LiveEngine(
         val c = lane.lines.current
         if (c.source.isEmpty() && c.translated.isEmpty()) return
         val to = lane.session.target
-        callbacks.onPartial(c.source, c.translated, fromOf(c.lang, to), to)
+        val from = fromOf(c.lang, to)
+        // 이미 목표 언어인 말(번역이 안 나올 말)은 확정 전 줄에도 띄우지 않아요
+        if (c.translated.isEmpty() && from == to && lanes.size == 1) return
+        callbacks.onPartial(c.source, c.translated, from, to)
     }
 
     private fun emitLine(lane: Lane, line: LineAssembler.Line) {
@@ -156,9 +166,21 @@ class LiveEngine(
     private fun fromOf(lang: String?, to: String): String =
         lang ?: targets.firstOrNull { it != to } ?: ""
 
+    /** 서버 멈춤: 연결은 살아 있는데 번역이 안 와요. 보통 몰아서 다시 오니 끊지 않고 알리기만 해요 */
+    private fun checkStall(now: Long) {
+        if (stallNoticed || !waitingFirst || speechStartAt == 0L) return
+        val wait = now - speechStartAt
+        if (wait > stallMs) {
+            stallNoticed = true
+            callbacks.onLog("지연 · ${wait}ms 동안 번역 없음 (서버 멈춤일 수 있음)")
+            callbacks.onState("지연 · 번역이 늦어지고 있어요 (Gemini 서버 지연) · 곧 몰아서 나와요")
+        }
+    }
+
     private fun measure(rms: Double, now: Long) {
         if (rms < SPEECH_RMS) { if (quietSince == 0L) quietSince = now; return }
-        if (quietSince > 0 && now - quietSince > 1000) { speechStartAt = now - 100; waitingFirst = true }
+        // 아직 번역이 안 온 말이 있으면 그 시작 시각을 그대로 둬요 (서버 지연을 제대로 재려고)
+        if (quietSince > 0 && now - quietSince > 1000 && !waitingFirst) { speechStartAt = now - 100; waitingFirst = true }
         quietSince = 0
     }
 
