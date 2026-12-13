@@ -445,6 +445,97 @@
     };
   } catch (e) {}
 
+  // 6) Gemini 실시간 번역 (듣기 · 실시간 대화)
+  //    키가 있고 켜져 있으면 index.html 에 원래 있던 "스트림" 길(FriendlyNative.streamStart)을 써요.
+  //    휴대폰이 마이크를 계속 열어 두고 Gemini 가 듣는 동시에 번역해서, 말 사이에 끊기거나 앞말을 잃지 않아요.
+  //    연결이 안 되면 앱이 ftolkLiveFallback 을 불러 주고, 원래 휴대폰 음성 인식 길로 다시 시작해요.
+  try {
+    var liveOn = function () {
+      try { return (mode === 'listen' || mode === 'live') && !!(N && N.liveReady && N.liveReady()); } catch (e) { return false; }
+    };
+    useStream = function () { return liveOn(); };
+    useRealtime = function () { return liveOn(); };
+
+    var originalStatus = status;
+    status = function (t) {
+      if (typeof t === 'string' && t.indexOf('GPT 실시간 통역 연결됨') === 0) t = 'Gemini 실시간 번역 연결됨 · 말씀하세요';
+      return originalStatus(t);
+    };
+
+    window.ftolkLiveFallback = function (reason) {
+      try { loadAi(); } catch (e) {}
+      notice('Gemini 실시간 번역 연결 실패 · 휴대폰 음성 인식으로 계속해요' + (reason ? ' (' + reason + ')' : ''));
+      setTimeout(function () {
+        if ((mode === 'listen' || mode === 'live') && !liveActive && !liveStopping && !useStream()) toggleLive();
+      }, 150);
+    };
+
+    if (ai) {
+      var box = document.createElement('div');
+      box.className = 'ftalk-gemini';
+      box.innerHTML =
+        '<h4>Gemini 실시간 번역 (듣기 · 실시간 대화)</h4>' +
+        '<label class="gm-row"><input type="checkbox" id="gmEnabled"> 듣기 · 실시간 대화에 Gemini 실시간 번역 쓰기</label>' +
+        '<input type="password" id="gmKey" class="key-input" placeholder="AIza… Gemini API 키" autocomplete="off" spellcheck="false">' +
+        '<div class="ai-row"><button type="button" id="gmSave">저장</button><button type="button" id="gmTest">연결 테스트</button><button type="button" id="gmDelete">삭제</button></div>' +
+        '<label class="gm-field">실시간 번역 모델<input type="text" id="gmLiveModel" spellcheck="false" autocomplete="off"></label>' +
+        '<label class="gm-field">글 번역·사진 모델<input type="text" id="gmTextModel" spellcheck="false" autocomplete="off"></label>' +
+        '<label class="gm-field">하루 사용 한도(분, 0 = 제한 없음)<input type="number" id="gmLimit" min="0" step="5"></label>' +
+        '<div class="gm-info" id="gmInfo"></div>' +
+        '<div class="gm-help">키는 Google AI Studio(aistudio.google.com)의 "Get API key"에서 무료로 만들 수 있어요. 키는 휴대폰 안에 암호화해서 저장해요.</div>';
+      var anchor = document.getElementById('aiTestOut');
+      if (anchor && anchor.parentNode === ai) ai.insertBefore(box, anchor); else ai.appendChild(box);
+      var st = document.createElement('style');
+      st.textContent =
+        '.ftalk-gemini{margin-top:14px}' +
+        '.ftalk-gemini .gm-row{display:flex;gap:8px;align-items:center;margin:6px 0}' +
+        '.ftalk-gemini .gm-field{display:block;font-size:13px;margin:8px 0}' +
+        '.ftalk-gemini .gm-field input{display:block;width:100%;box-sizing:border-box;margin-top:4px}' +
+        '.ftalk-gemini .gm-info,.ftalk-gemini .gm-help{font-size:12px;opacity:.8;margin-top:6px;line-height:1.5}';
+      document.head.appendChild(st);
+
+      var $g = function (id) { return document.getElementById(id); };
+      var paint = function () {
+        var c = {}; try { c = loadAi(); } catch (e) {}
+        $g('gmEnabled').checked = c.liveEnabled !== false;
+        $g('gmKey').placeholder = c.hasGeminiKey ? ('저장됨: ' + (c.geminiKey || '') + ' (바꾸려면 새 키 입력)') : 'AIza… Gemini API 키';
+        if (document.activeElement !== $g('gmLiveModel')) $g('gmLiveModel').value = c.liveModel || '';
+        if (document.activeElement !== $g('gmTextModel')) $g('gmTextModel').value = c.textModel || '';
+        if (document.activeElement !== $g('gmLimit')) $g('gmLimit').value = c.liveLimit || 0;
+        var min = Math.round((c.liveTodaySec || 0) / 60);
+        var state = !c.hasGeminiKey ? '키가 없어서 휴대폰 음성 인식을 써요.'
+          : c.liveBroken ? ('지난번 연결 실패로 잠시 꺼짐: ' + c.liveBroken + ' · 키를 다시 저장하거나 켜기를 다시 누르면 재시도해요.')
+          : c.liveReady ? '듣기 · 실시간 대화에서 Gemini 실시간 번역을 써요.'
+          : (c.liveEnabled === false ? '꺼져 있어요.' : '오늘 한도를 다 써서 휴대폰 음성 인식을 써요.');
+        $g('gmInfo').textContent = state + ' 오늘 사용: ' + min + '분' + (c.liveLimit ? ' / ' + c.liveLimit + '분' : '');
+      };
+      var set = function (o) { try { N.setLive(JSON.stringify(o)); } catch (e) {} paint(); };
+      var saveTyped = function () {
+        var v = $g('gmKey').value.trim();
+        if (v) { N.saveKey('gemini', v); $g('gmKey').value = ''; }
+        return v;
+      };
+      $g('gmEnabled').onchange = function () { stopAll(); set({ enabled: $g('gmEnabled').checked }); };
+      $g('gmLiveModel').onchange = function () { set({ model: $g('gmLiveModel').value.trim() }); };
+      $g('gmTextModel').onchange = function () { set({ textModel: $g('gmTextModel').value.trim() }); };
+      $g('gmLimit').onchange = function () { set({ limit: Math.max(0, parseInt($g('gmLimit').value, 10) || 0) }); };
+      $g('gmSave').onclick = function () {
+        if (!saveTyped()) { notice('키를 입력하세요.'); return; }
+        paint(); notice('Gemini 키 저장됨 · 연결 테스트를 눌러 확인하세요');
+      };
+      $g('gmDelete').onclick = function () { stopAll(); N.saveKey('gemini', ''); paint(); notice('Gemini 키 삭제됨'); };
+      $g('gmTest').onclick = function () {
+        saveTyped(); paint();
+        var out = $g('aiTestOut'); if (out) out.textContent = 'Gemini 연결 테스트 중… (최대 10초)';
+        N.testCloud('gemini');
+      };
+      paint();
+      // 설정 창을 열 때마다 오늘 사용량·상태를 새로 보여 줘요.
+      var originalRenderAi = renderAi;
+      renderAi = function () { var r = originalRenderAi.apply(this, arguments); try { paint(); } catch (e) {} return r; };
+    }
+  } catch (e) { try { console.error('ftolk gemini', e); } catch (x) {} }
+
   // 4) 뒤로 가기: 열린 창 닫기 → 다른 모드면 눌러 말하기로 → 그다음 앱 종료
   window.ftolkBack = function () {
     if (document.querySelector('.sheet-backdrop.open')) { closeAll(); return 'handled'; }

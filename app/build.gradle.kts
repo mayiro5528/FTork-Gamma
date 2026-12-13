@@ -145,5 +145,8 @@ dependencies {
     implementation("androidx.camera:camera-view:$cameraX")
 
     // 단위 테스트 (PC 에서 실행: gradlew testDebugUnitTest)
+    // Gemini 실시간 번역 웹소켓 · Gemini REST
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303") // 단위 테스트에서 org.json 실제 구현
 }

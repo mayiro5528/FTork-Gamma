@@ -34,6 +34,14 @@ import com.ftork.gamma.speech.Pcm
 import com.ftork.gamma.speech.Speaker
 import com.ftork.gamma.speech.MissedSpeech
 import com.ftork.gamma.speech.SpeechListener
+import com.ftork.gamma.ai.GeminiClient
+import com.ftork.gamma.data.KeyVault
+import com.ftork.gamma.data.UsageMeter
+import com.ftork.gamma.live.LiveEngine
+import com.ftork.gamma.live.LiveProtocol
+import com.ftork.gamma.live.LiveSession
+import com.ftork.gamma.service.ListenService
+import com.ftork.gamma.speech.MicCapture
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.Job
@@ -76,6 +84,19 @@ class FriendlyBridge(private val activity: MainActivity) {
     private var cloudOff: String? = null
     private val photos = PhotoTranslator(engine)
     private val log = ArrayDeque<String>()
+
+    // ---- Gemini (실시간 번역 · 글 모델) ----
+    private val vault = KeyVault(activity)
+    private val usage = UsageMeter(activity)
+    private val livePrefs = activity.getSharedPreferences("ftalk_live", Context.MODE_PRIVATE)
+    private val liveHttp by lazy { LiveSession.client() }
+    private val gemini by lazy { GeminiClient({ vault.get(KeyVault.GEMINI) }, activity.packageName, { engine.certSha1 }) }
+    private val mic by lazy { MicCapture(activity.getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager) }
+    private var live: LiveEngine? = null
+    private var liveStreamId = 0
+    /** 이번 실행에서 Gemini 실시간 번역이 안 됐으면 그 이유 (그동안은 기존 듣기 방식) */
+    @Volatile private var liveBroken: String? = null
+    init { livePrefs.getString("textModel", null)?.let { gemini.chosen = it } }
 
     private var me = "ko"
     private var partner = "vi"
@@ -143,6 +164,11 @@ class FriendlyBridge(private val activity: MainActivity) {
             .put("sha1", engine.certSha1 ?: "")
             .put("speechService", if (cloudOn()) listener.serviceLabel + " + 놓친 말은 Google Cloud 음성 인식" else listener.serviceLabel + (cloudOff?.let { " · Google 음성 인식 꺼짐: $it" } ?: ""))
             .put("cloudSpeech", cloudOn())
+            .put("hasGeminiKey", vault.get(KeyVault.GEMINI).isNotEmpty())
+            .put("geminiKey", vault.get(KeyVault.GEMINI).let { if (it.length > 10) it.take(6) + "…" + it.takeLast(4) else "" })
+            .put("liveEnabled", liveEnabled).put("liveModel", liveModel).put("textModel", gemini.chosen)
+            .put("liveLimit", usage.limitMinutes).put("liveTodaySec", usage.secondsToday)
+            .put("liveReady", liveReady()).put("liveBroken", liveBroken ?: "")
             .toString()
     }
 
@@ -161,12 +187,14 @@ class FriendlyBridge(private val activity: MainActivity) {
     @JavascriptInterface
     fun saveKey(kind: String, value: String) {
         if (kind == "google") { engine.googleKey = value; cloudOff = null }
+        if (kind == "gemini") { vault.put(KeyVault.GEMINI, value); liveBroken = null }
     }
 
     /** 설정 화면의 "연결 테스트" */
     @JavascriptInterface
     fun testCloud(kind: String) {
         activity.lifecycleScope.launch {
+            if (kind == "gemini") { testGemini(); return@launch }
             val message = if (kind != "google") "FTalk 은 Google 키만 써요."
             else if (!engine.hasGoogleKey) "Google 키를 먼저 저장하세요."
             else {
@@ -706,9 +734,13 @@ class FriendlyBridge(private val activity: MainActivity) {
         // 번역을 소리 내 읽는 동안에는 연속 듣기를 멈춰요 (읽는 소리를 다시 받아쓰지 않게)
         if (flow.carry) stopFlow()
         speaker.rate = rate.toFloat().coerceIn(0.5f, 2f)
+        // Gemini 실시간 번역 중이면: 읽는 동안 마이크 소리 대신 조용한 소리를 보내요 (읽는 소리를 다시 번역하지 않게)
+        if (live?.running == true) mic.muted = true
         val error = speaker.speak(text, lang, earpiece) {
+            main.postDelayed({ mic.muted = false }, 250)
             activity.callJs("friendlyNativeTts", "done", "")
         }
+        if (error != null) mic.muted = false
         if (error != null) {
             note("읽기 실패 $lang: $error")
             val detail = if (error.contains("언어")) "lang" else "init"
@@ -718,7 +750,7 @@ class FriendlyBridge(private val activity: MainActivity) {
         earpiece = false
     }
 
-    @JavascriptInterface fun stopSpeaking() = ui { speaker.stop(); speaker.useEarpiece(false) }
+    @JavascriptInterface fun stopSpeaking() = ui { speaker.stop(); speaker.useEarpiece(false); mic.muted = false }
 
     // ================= 계산기 환율 =================
 
@@ -956,9 +988,194 @@ class FriendlyBridge(private val activity: MainActivity) {
     companion object {
         const val DOWNLOAD_PAGE = "https://github.com/mayiro5528/FTork-Gamma/releases/latest"
         const val LATEST_API = "https://api.github.com/repos/mayiro5528/FTork-Gamma/releases/latest"
+        /** 실시간 번역 모델 후보 (앞에서부터). 첫 번째는 공식 문서 기준, 두 번째는 다른 앱에서 쓰는 이름 */
+        val LIVE_MODELS = listOf(LiveProtocol.DEFAULT_MODEL, "gemini-4-live-translate")
+    }
+
+    // ================= Gemini 실시간 번역 (듣기 · 실시간 대화) =================
+    // 화면(index.html)에 원래 있던 "스트림" 통로(streamStart / streamStop)를 Gemini Live 로 구현해요.
+    // 휴대폰 음성 인식기처럼 말마다 껐다 켜지 않고, 마이크 하나를 계속 열어 서버로 흘려보내요.
+    // 화면 이벤트: start · partial{text,result,from,to} · pair{from,to,text,result} · notice · error · end
+
+    private var liveEnabled: Boolean
+        get() = livePrefs.getBoolean("enabled", true)
+        set(v) { livePrefs.edit().putBoolean("enabled", v).apply() }
+    private var liveModel: String
+        get() = livePrefs.getString("model", "") ?: ""
+        set(v) { livePrefs.edit().putString("model", v.trim()).apply() }
+
+    private fun liveModels(): List<String> =
+        LinkedHashSet<String>().apply { liveModel.takeIf { it.isNotEmpty() }?.let(::add); addAll(LIVE_MODELS) }.toList()
+
+    /** 듣기 · 실시간 대화를 Gemini 로 할지 (키 있음 + 켜 둠 + 이번 실행에 실패한 적 없음 + 한도 안) */
+    @JavascriptInterface
+    fun liveReady(): Boolean =
+        liveEnabled && liveBroken == null && vault.get(KeyVault.GEMINI).isNotEmpty() && !usage.over()
+
+    /** 설정 화면: {enabled, model, textModel, limit} 중 온 것만 바꿔요 */
+    @JavascriptInterface
+    fun setLive(json: String) {
+        runCatching {
+            val o = JSONObject(json)
+            if (o.has("enabled")) { liveEnabled = o.optBoolean("enabled", true); liveBroken = null }
+            if (o.has("model")) liveModel = o.optString("model")
+            if (o.has("textModel")) o.optString("textModel").trim().takeIf { it.isNotEmpty() }?.let { gemini.chosen = it; livePrefs.edit().putString("textModel", it).apply() }
+            if (o.has("limit")) usage.limitMinutes = o.optInt("limit", 0)
+        }
+    }
+
+    @JavascriptInterface
+    fun streamStart(id: Int, optsJson: String) = ui {
+        val o = runCatching { JSONObject(optsJson) }.getOrDefault(JSONObject())
+        fun list(name: String) = o.optJSONArray(name)?.let { a -> (0 until a.length()).map { a.optString(it) } }.orEmpty().filter { it.isNotEmpty() }
+        val targets = list("outputs").ifEmpty { listOf(me) }.distinct()
+        activity.withMicPermission { granted ->
+            if (!granted) { emitSpeech(id, "error", "not-allowed"); emitSpeech(id, "end", ""); return@withMicPermission }
+            val key = vault.get(KeyVault.GEMINI)
+            if (key.isEmpty()) { emitSpeech(id, "error", "Gemini 키가 없어요"); emitSpeech(id, "end", ""); return@withMicPermission }
+            if (usage.over()) {
+                emitSpeech(id, "error", "오늘 Gemini 실시간 번역 한도(${usage.limitMinutes}분)를 다 썼어요. 설정에서 바꿀 수 있어요.")
+                emitSpeech(id, "end", ""); return@withMicPermission
+            }
+            live?.stop("새로 시작")
+            stopFlow(); listener.stop(); speaker.stop()
+            liveStreamId = id
+            mic.feedFrom = if (BuildConfig.DEBUG) listener.virtualMic?.pcmCopy() else null
+            mic.muted = false
+            val engineNow = LiveEngine(liveHttp, mic, liveCallbacks(id))
+            live = engineNow
+            ListenService.start(activity)
+            note("Gemini 실시간 번역 시작 · 목표 ${targets.joinToString()} · 모델 ${liveModels().first()}")
+            engineNow.start(LiveEngine.Options(key, liveModels(), targets, activity.packageName, engine.certSha1))
+            main.postDelayed(limitCheck, 10_000)
+        }
+    }
+
+    /** 멈춤 버튼: 들은 데까지 확정하고 멈춰요 */
+    @JavascriptInterface
+    fun streamStop(id: Int) = ui { if (id == liveStreamId) live?.stop("사용자가 멈춤") }
+
+    private val limitCheck: Runnable = object : Runnable {
+        override fun run() {
+            val e = live ?: return
+            if (!e.running) return
+            if (usage.over(e.seconds)) { e.stop("오늘 한도 ${usage.limitMinutes}분을 다 씀"); return }
+            main.postDelayed(this, 10_000)
+        }
+    }
+
+    private fun liveCallbacks(id: Int) = object : LiveEngine.Callbacks {
+        var started = false
+        override fun onState(text: String) { ui {
+            if (liveStreamId != id) return@ui
+            if (!started && text.startsWith("번역 중")) { started = true; emitSpeech(id, "start", "") }
+        } }
+        override fun onPartial(source: String, translated: String, from: String, to: String) { ui {
+            if (liveStreamId == id) emitSpeech(id, "partial", JSONObject().put("text", source).put("result", translated).put("from", from).put("to", to).toString())
+        } }
+        override fun onLine(source: String, translated: String, from: String, to: String) { ui {
+            note("Live 확정 [$from→$to] $source → $translated")
+            if (liveStreamId == id) emitSpeech(id, "pair", JSONObject().put("from", from).put("to", to).put("text", source).put("result", translated).toString())
+        } }
+        override fun onLog(line: String) = note("Live $line")
+        override fun onStopped(reason: String, hadLines: Boolean) { ui {
+            val e = live
+            if (e != null) { usage.add(e.seconds); note("Live 사용 ${e.seconds}초 · 오늘 ${usage.secondsToday / 60}분 · 지연 ${e.lastLatencyMs}ms") }
+            main.removeCallbacks(limitCheck)
+            mic.muted = false
+            ListenService.stop(activity)
+            if (liveStreamId != id) return@ui
+            val byUser = reason.startsWith("사용자") || reason.startsWith("새로") || reason.startsWith("앱 닫음")
+            if (!byUser && !hadLines && !reason.startsWith("오늘 한도")) {
+                // 한 줄도 번역하지 못하고 끊겼어요 → 이번 실행은 기존 듣기 방식으로 (화면이 바로 다시 시작해요)
+                liveBroken = reason
+                note("Gemini 실시간 번역 실패 → 기존 방식: $reason")
+                emitSpeech(id, "end", "")
+                activity.callJs("ftolkLiveFallback", reason)
+            } else {
+                if (!byUser) emitSpeech(id, "notice", "실시간 번역 멈춤 · $reason")
+                emitSpeech(id, "end", "")
+            }
+            liveStreamId = 0
+            live = null
+        } }
+    }
+
+    /** 설정 화면 "Gemini 연결 테스트": 글 모델과 실시간 번역 연결을 각각 확인해요 */
+    private fun testGemini() {
+        activity.lifecycleScope.launch {
+            val key = vault.get(KeyVault.GEMINI)
+            val message = if (key.isEmpty()) "Gemini 키를 먼저 저장하세요." else withContext(Dispatchers.IO) {
+                val text = try {
+                    val t0 = System.currentTimeMillis()
+                    val out = gemini.generate("번역문만 출력하세요.", "한국어를 베트남어로 번역하세요:\n안녕하세요")
+                    "연결 성공 · Gemini 글 모델 (${gemini.chosen}, ${System.currentTimeMillis() - t0}ms): 안녕하세요 → $out"
+                } catch (e: Exception) { "연결 실패 · Gemini 글 모델: ${e.message}" }
+                text + "\n" + testLiveConnect(key)
+            }
+            activity.callJs("friendlyNativeAi", "test", JSONObject().put("message", message).toString())
+        }
+    }
+
+    /** 실시간 번역 연결만 열어 보고(소리는 보내지 않음) 준비되면 닫아요. 백그라운드 스레드에서 */
+    private fun testLiveConnect(key: String): String {
+        val done = java.util.concurrent.CountDownLatch(1)
+        var result = "연결 실패 · Gemini 실시간 번역: 응답 없음 (10초)"
+        val s = LiveSession(liveHttp, key, liveModels(), partner, object : LiveSession.Listener {
+            override fun onReady(session: LiveSession, model: String, ms: Long) {
+                result = "연결 성공 · Gemini 실시간 번역 ($model, ${ms}ms)"; done.countDown()
+            }
+            override fun onMessage(session: LiveSession, message: LiveProtocol.Message) {}
+            override fun onLog(session: LiveSession, line: String) = note("Live 테스트 $line")
+            override fun onFailed(session: LiveSession, reason: String) {
+                result = "연결 실패 · Gemini 실시간 번역: $reason\n(설정의 실시간 번역 모델 이름을 확인하세요)"; done.countDown()
+            }
+        }, activity.packageName, engine.certSha1)
+        s.start()
+        done.await(10, java.util.concurrent.TimeUnit.SECONDS)
+        s.stop()
+        return result
+    }
+
+    /**
+     * 시험용 (디버그 빌드): 음성 파일 하나를 Gemini 실시간 번역으로 틀어서 확정 줄 · 지연을 로그(FTalkTest)로 남겨요.
+     *  am start ... --es live_bench "v1.mp3" --es live_targets "ko"   (실시간 대화 시험: "ko,vi")
+     * 기존 RecognitionBench 와 같은 파일로 비교하려고 만들었어요.
+     */
+    fun startLiveBench(name: String, targetsCsv: String) {
+        if (!BuildConfig.DEBUG) return
+        val key = vault.get(KeyVault.GEMINI)
+        if (key.isEmpty()) { note("Live 벤치: Gemini 키 없음"); return }
+        activity.lifecycleScope.launch(Dispatchers.Default) {
+            val v = runCatching { com.ftork.gamma.speech.VirtualMic.load(listOf(java.io.File(activity.filesDir, name))) }
+                .onFailure { note("Live 벤치 실패: $it") }.getOrNull() ?: return@launch
+            val pcm = v.pcmCopy()
+            main.post {
+                val benchMic = MicCapture(null).apply { feedFrom = pcm }
+                val t0 = android.os.SystemClock.elapsedRealtime()
+                val targets = targetsCsv.split(',').map { it.trim() }.filter { it.isNotEmpty() }.ifEmpty { listOf(me) }
+                var lines = 0
+                lateinit var bench: LiveEngine
+                bench = LiveEngine(liveHttp, benchMic, object : LiveEngine.Callbacks {
+                    override fun onState(text: String) = note("Live 벤치 상태 $text")
+                    override fun onPartial(source: String, translated: String, from: String, to: String) {}
+                    override fun onLine(source: String, translated: String, from: String, to: String) {
+                        lines++
+                        note("Live 벤치 줄 ${android.os.SystemClock.elapsedRealtime() - t0}ms [$from→$to] $source → $translated")
+                    }
+                    override fun onLog(line: String) = note("Live 벤치 $line")
+                    override fun onStopped(reason: String, hadLines: Boolean) =
+                        note("Live 벤치 끝 · $reason · ${lines}줄 · 마지막 지연 ${bench.lastLatencyMs}ms")
+                })
+                bench.start(LiveEngine.Options(key, liveModels(), targets, activity.packageName, engine.certSha1))
+                // 파일 길이 + 5초 뒤 멈춰요 (마지막 줄 확정 여유)
+                main.postDelayed({ bench.stop("벤치 끝") }, v.durationMs + 5_000)
+            }
+        }
     }
 
     fun shutdown() {
+        live?.stop("앱 닫음")
         listener.reset()
         speaker.shutdown()
         photos.close()
